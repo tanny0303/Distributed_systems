@@ -1,0 +1,5 @@
+# Unicast discovery fallback (used when UDP broadcast is blocked, e.g. on eduroam).
+# Copy this file to seeds.txt and list the IPs of the other laptops, one per line
+# (optionally IP:port if you changed --discovery-port). Lines starting with # are ignored.
+# 192.168.137.1
+# 192.168.137.25
