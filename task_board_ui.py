@@ -1,31 +1,26 @@
-import json
+"""Tkinter GUI for SyncBoard (adapted from the original Task Board UI).
+
+The GUI thread never touches the network: the ClientNode's network thread puts
+notifications on a queue, which the GUI polls every 100 ms and re-renders from.
+"""
 import queue
-import socket
-import threading
 import tkinter as tk
-from tkinter import messagebox, ttk
+from tkinter import messagebox, simpledialog, ttk
 
-
-STATUSES = ("To Do", "In Progress", "Done")
+from board import STATUSES
 
 
 class TaskBoardApp:
-    def __init__(self, root, send_request):
+    def __init__(self, root, node):
         self.root = root
-        self.send_request = send_request
-        self.root.title("Task Board")
-        self.root.geometry("900x520")
+        self.node = node
+        self.root.title("SyncBoard - client {}".format(node.client_id[:8]))
+        self.root.geometry("960x560")
         self.root.minsize(720, 420)
-
-        self.tasks = []
         self.selected_task_id = None
-        self.response_queue = queue.Queue()
-        self.request_in_progress = False
         self.task_views = {}
-        self.busy_widgets = []
-
         self._build_ui()
-        self.root.after(100, self.refresh_tasks)
+        self.root.after(100, self._poll)
 
     def _build_ui(self):
         self.root.columnconfigure(0, weight=1)
@@ -36,12 +31,8 @@ class TaskBoardApp:
         content.columnconfigure(0, weight=1)
         content.rowconfigure(2, weight=1)
 
-        heading = ttk.Label(
-            content,
-            text="Task Board",
-            font=("TkDefaultFont", 18, "bold"),
-        )
-        heading.grid(row=0, column=0, sticky="w", pady=(0, 12))
+        ttk.Label(content, text="SyncBoard", font=("TkDefaultFont", 18, "bold")).grid(
+            row=0, column=0, sticky="w", pady=(0, 12))
 
         add_frame = ttk.Frame(content)
         add_frame.grid(row=1, column=0, sticky="ew", pady=(0, 12))
@@ -49,18 +40,17 @@ class TaskBoardApp:
         self.title_entry = ttk.Entry(add_frame)
         self.title_entry.grid(row=0, column=0, sticky="ew", padx=(0, 8))
         self.title_entry.bind("<Return>", lambda _event: self.add_task())
-        self.add_button = ttk.Button(add_frame, text="Add task", command=self.add_task)
-        self.add_button.grid(row=0, column=1)
+        ttk.Button(add_frame, text="Add card", command=self.add_task).grid(row=0, column=1)
 
         board = ttk.Frame(content)
         board.grid(row=2, column=0, sticky="nsew")
+        board.rowconfigure(0, weight=1)
         for column, status in enumerate(STATUSES):
             board.columnconfigure(column, weight=1, uniform="status")
             panel = ttk.LabelFrame(board, text=status, padding=8)
             panel.grid(row=0, column=column, sticky="nsew", padx=5)
             panel.columnconfigure(0, weight=1)
             panel.rowconfigure(0, weight=1)
-
             task_view = ttk.Treeview(panel, show="tree", selectmode="browse", height=14)
             task_view.grid(row=0, column=0, sticky="nsew")
             task_view.bind("<<TreeviewSelect>>", self._on_task_selected)
@@ -68,179 +58,103 @@ class TaskBoardApp:
 
         controls = ttk.Frame(content)
         controls.grid(row=3, column=0, sticky="ew", pady=(12, 0))
-        self.status_choice = tk.StringVar(value=STATUSES[0])
-        self.status_picker = ttk.Combobox(
-            controls,
-            textvariable=self.status_choice,
-            values=STATUSES,
-            state="readonly",
-            width=16,
-        )
-        self.status_picker.grid(row=0, column=0, padx=(0, 8))
-        self.move_button = ttk.Button(
-            controls,
-            text="Move selected",
-            command=self.move_selected_task,
-        )
-        self.move_button.grid(row=0, column=1, padx=(0, 8))
-        self.delete_button = ttk.Button(
-            controls,
-            text="Delete selected",
-            command=self.delete_selected_task,
-        )
-        self.delete_button.grid(row=0, column=2, padx=(0, 8))
-        self.refresh_button = ttk.Button(
-            controls,
-            text="Refresh",
-            command=self.refresh_tasks,
-        )
-        self.refresh_button.grid(row=0, column=3)
+        self.status_choice = tk.StringVar(value=STATUSES[1])
+        ttk.Combobox(controls, textvariable=self.status_choice, values=STATUSES,
+                     state="readonly", width=16).grid(row=0, column=0, padx=(0, 8))
+        ttk.Button(controls, text="Move selected", command=self.move_selected_task).grid(row=0, column=1, padx=(0, 8))
+        ttk.Button(controls, text="Edit selected", command=self.edit_selected_task).grid(row=0, column=2, padx=(0, 8))
+        ttk.Button(controls, text="Delete selected", command=self.delete_selected_task).grid(row=0, column=3)
 
-        self.message = tk.StringVar(value="Connecting to task board...")
-        ttk.Label(content, textvariable=self.message).grid(
-            row=4,
-            column=0,
-            sticky="w",
-            pady=(10, 0),
-        )
-        self.busy_widgets = [
-            self.title_entry,
-            self.add_button,
-            self.status_picker,
-            self.move_button,
-            self.delete_button,
-            self.refresh_button,
-        ]
+        self.message = tk.StringVar(value="")
+        ttk.Label(content, textvariable=self.message).grid(row=4, column=0, sticky="w", pady=(10, 0))
+        self.status = tk.StringVar(value="Looking for the leader...")
+        ttk.Label(content, textvariable=self.status, foreground="#555").grid(row=5, column=0, sticky="w")
+
+    # ------------------------------------------------------------ rendering
+    def _poll(self):
+        render = False
+        try:
+            while True:
+                kind, payload = self.node.ui_queue.get_nowait()
+                if kind == "board":
+                    render = True
+                elif kind == "result":
+                    ok, text = payload
+                    self.message.set(text if ok else "Rejected: " + text)
+                elif kind == "event":
+                    self.message.set("Update " + payload)
+        except queue.Empty:
+            pass
+        if render:
+            self._render_tasks()
+        self.status.set(self.node.status_text())
+        self.root.after(100, self._poll)
+
+    def _render_tasks(self):
+        keep = self.selected_task_id
+        for status, task_view in self.task_views.items():
+            task_view.delete(*task_view.get_children())
+        for task in self.node.cards():
+            view = self.task_views.get(task["status"])
+            if view is not None:
+                view.insert("", "end", iid=str(task["id"]), text="[{}] {}".format(task["id"], task["title"]))
+        self.selected_task_id = None
+        if keep is not None:
+            for task_view in self.task_views.values():
+                if task_view.exists(str(keep)):
+                    task_view.selection_set(str(keep))
+                    self.selected_task_id = keep
 
     def _on_task_selected(self, event):
         selected = event.widget.selection()
         if selected:
             for task_view in self.task_views.values():
-                other_selection = task_view.selection()
-                if task_view is not event.widget and other_selection:
-                    task_view.selection_remove(*other_selection)
-
-        self.selected_task_id = None
-        for task_view in self.task_views.values():
-            selection = task_view.selection()
-            if selection:
-                self.selected_task_id = int(selection[0])
-                break
-
-    def _render_tasks(self):
-        self.selected_task_id = None
-        for status, task_view in self.task_views.items():
-            task_view.delete(*task_view.get_children())
-            for task in self.tasks:
-                if task["status"] == status:
-                    task_view.insert(
-                        "",
-                        "end",
-                        iid=str(task["id"]),
-                        text="[{}] {}".format(task["id"], task["title"]),
-                    )
+                if task_view is not event.widget and task_view.selection():
+                    task_view.selection_remove(*task_view.selection())
+            self.selected_task_id = int(selected[0])
 
     def _selected_task(self):
-        for task in self.tasks:
+        for task in self.node.cards():
             if task["id"] == self.selected_task_id:
                 return task
         return None
 
+    # ------------------------------------------------------------ actions
     def add_task(self):
         title = self.title_entry.get().strip()
         if not title:
-            self.message.set("Enter a task title first.")
+            self.message.set("Enter a card title first.")
             return
-        self._send_action({"action": "add", "title": title})
+        self.node.submit({"action": "add", "title": title})
+        self.title_entry.delete(0, tk.END)
 
     def move_selected_task(self):
         task = self._selected_task()
         if task is None:
-            self.message.set("Select a task to change its status.")
+            self.message.set("Select a card to move.")
             return
-        self._send_action({
-            "action": "update",
-            "id": task["id"],
-            "status": self.status_choice.get(),
-        })
+        self.node.submit({"action": "move", "id": task["id"], "status": self.status_choice.get()})
+
+    def edit_selected_task(self):
+        task = self._selected_task()
+        if task is None:
+            self.message.set("Select a card to edit.")
+            return
+        title = simpledialog.askstring("Edit card", "New title:", initialvalue=task["title"], parent=self.root)
+        if title and title.strip():
+            self.node.submit({"action": "edit", "id": task["id"], "title": title.strip()})
 
     def delete_selected_task(self):
         task = self._selected_task()
         if task is None:
-            self.message.set("Select a task to delete.")
+            self.message.set("Select a card to delete.")
             return
-        confirmed = messagebox.askyesno(
-            "Delete task",
-            'Delete "{}"?'.format(task["title"]),
-            parent=self.root,
-        )
-        if confirmed:
-            self._send_action({"action": "delete", "id": task["id"]})
-
-    def refresh_tasks(self):
-        self._send_action({"action": "list"})
-
-    def _send_action(self, request):
-        if self.request_in_progress:
-            return
-        self.request_in_progress = True
-        self.message.set("Contacting task board...")
-        for widget in self.busy_widgets:
-            widget.configure(state="disabled")
-
-        worker = threading.Thread(
-            target=self._request_worker,
-            args=(request,),
-            daemon=True,
-        )
-        worker.start()
-        self.root.after(50, self._check_response)
-
-    def _request_worker(self, request):
-        try:
-            result = self.send_request(request)
-            self.response_queue.put((request, result, None))
-        except (OSError, UnicodeDecodeError, json.JSONDecodeError) as error:
-            self.response_queue.put((request, None, error))
-
-    def _check_response(self):
-        try:
-            request, response, error = self.response_queue.get_nowait()
-        except queue.Empty:
-            self.root.after(50, self._check_response)
-            return
-
-        self.request_in_progress = False
-        for widget in self.busy_widgets:
-            widget.configure(state="readonly" if widget is self.status_picker else "normal")
-
-        if error is not None:
-            if isinstance(error, socket.timeout):
-                self.message.set("No server response. Check that it is running and reachable.")
-            else:
-                self.message.set("Could not communicate with the server: {}".format(error))
-            return
-
-        if not isinstance(response, dict) or not isinstance(response.get("ok"), bool):
-            self.message.set("The server returned an invalid response.")
-            return
-
-        self.message.set(response.get("message", ""))
-        if not response["ok"]:
-            return
-
-        tasks = response.get("tasks")
-        if not isinstance(tasks, list):
-            self.message.set("The server response did not include a task list.")
-            return
-
-        self.tasks = tasks
-        self._render_tasks()
-        if request["action"] == "add":
-            self.title_entry.delete(0, tk.END)
+        if messagebox.askyesno("Delete card", 'Delete "{}"?'.format(task["title"]), parent=self.root):
+            self.node.submit({"action": "delete", "id": task["id"]})
 
 
-def launch(send_request):
+def launch(node):
     root = tk.Tk()
-    TaskBoardApp(root, send_request)
+    TaskBoardApp(root, node)
     root.mainloop()
+    node.stop()
