@@ -12,6 +12,9 @@ import time
 
 # ---------------------------------------------------------------- constants
 DISCOVERY_PORT = 50000          # well-known UDP port for broadcast discovery
+MULTICAST_GROUP = "239.1.2.3"   # IP multicast group of the servers (class D, administratively scoped)
+MULTICAST_PORT = 5007
+MULTICAST_TTL = 1               # stay on the local network
 HEARTBEAT_INTERVAL = 1.0        # leader -> replicas
 HEARTBEAT_MISSES = 3            # missed heartbeats before a failure is suspected
 ANNOUNCE_INTERVAL = 2.0         # leader re-announces itself by broadcast
@@ -105,6 +108,26 @@ def make_udp_socket(port=0, reuse=False):
         except (OSError, ValueError):
             pass
     sock.bind(("", port))
+    return sock
+
+
+def set_multicast_sender(sock, local_ip):
+    """Send multicasts of this socket through the adapter that has local_ip."""
+    sock.setsockopt(socket.IPPROTO_IP, socket.IP_MULTICAST_TTL, MULTICAST_TTL)
+    # On by default, but other servers on the same laptop depend on it.
+    sock.setsockopt(socket.IPPROTO_IP, socket.IP_MULTICAST_LOOP, 1)
+    sock.setsockopt(socket.IPPROTO_IP, socket.IP_MULTICAST_IF, socket.inet_aton(local_ip))
+
+
+def make_multicast_receiver(local_ip):
+    """Socket that has joined MULTICAST_GROUP on the adapter that has local_ip."""
+    sock = make_udp_socket(MULTICAST_PORT, reuse=True)
+    try:
+        membership = socket.inet_aton(MULTICAST_GROUP) + socket.inet_aton(local_ip)
+        sock.setsockopt(socket.IPPROTO_IP, socket.IP_ADD_MEMBERSHIP, membership)
+    except OSError:
+        sock.close()
+        raise
     return sock
 
 

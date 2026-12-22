@@ -30,11 +30,11 @@ class ClientNode:
         self.verbose = verbose
         self.lock = threading.RLock()
         self.send_lock = threading.Lock()
+        self.op_lock = threading.Lock()  # requests leave in request-number order
         self.board = Board()
         self.seq = 0
         self.req_no = 0
         self.pending = collections.OrderedDict()   # req -> op, not yet answered
-        self.retry_at = {}
         self.conn = None
         self.leader = None
         self.connected = False
@@ -55,11 +55,15 @@ class ClientNode:
         self._close()
 
     def submit(self, op):
-        with self.lock:
-            self.req_no += 1
-            req = self.req_no
-            self.pending[req] = op
-        self._send({"type": "OP", "client": self.client_id, "req": req, "op": op})
+        with self.op_lock:
+            with self.lock:
+                self.req_no += 1
+                req = self.req_no
+                self.pending[req] = op
+                # Until the snapshot arrives the request only waits in pending; it is then
+                # sent after the older ones.
+                conn = self.conn if self.connected else None
+            self._send({"type": "OP", "client": self.client_id, "req": req, "op": op}, conn)
         return req
 
     def cards(self):
@@ -90,8 +94,7 @@ class ClientNode:
     def _notify(self, kind, payload=None):
         self.ui_queue.put((kind, payload))
 
-    def _send(self, msg):
-        conn = self.conn
+    def _send(self, msg, conn):
         if conn is None:
             return False
         try:
@@ -99,7 +102,8 @@ class ClientNode:
                 C.send_frame(conn, msg)
             return True
         except OSError:
-            self.dead = True
+            if self.conn is conn:
+                self.dead = True
             return False
 
     def _close(self):
@@ -157,24 +161,17 @@ class ClientNode:
             with self.lock:
                 self.leader = leader
             self._log("connected to leader {}:{}".format(leader["ip"], leader["tcp"]))
-            self._send({"type": "CLIENT_HELLO", "client": self.client_id, "last_seq": self.seq})
+            self._send({"type": "CLIENT_HELLO", "client": self.client_id, "last_seq": self.seq}, conn)
             threading.Thread(target=self._reader, args=(conn,), daemon=True).start()
             last_ping = 0.0
             while self.running and not self.dead and self.conn is conn:
                 now = time.time()
                 if now - last_ping >= C.CLIENT_PING_INTERVAL:
                     last_ping = now
-                    self._send({"type": "PING"})
+                    self._send({"type": "PING"}, conn)
                 if now - self.last_pong > C.CLIENT_PING_INTERVAL * C.CLIENT_PONG_MISSES + 1.0:
                     self._log("leader missed {} PONGs - treating it as failed".format(C.CLIENT_PONG_MISSES))
                     break
-                with self.lock:
-                    due = [r for r, t in self.retry_at.items() if t <= now]
-                    for req in due:
-                        del self.retry_at[req]
-                    resend = [(r, self.pending[r]) for r in due if r in self.pending]
-                for req, op in resend:
-                    self._send({"type": "OP", "client": self.client_id, "req": req, "op": op})
                 time.sleep(0.1)
             if self.conn is conn:
                 self._close()
@@ -189,30 +186,31 @@ class ClientNode:
         try:
             while True:
                 msg = C.recv_frame(conn)
-                if msg is None:
+                if msg is None or self.conn is not conn:
                     break
-                self._handle(msg)
+                self._handle(msg, conn)
         except (OSError, ConnectionError, KeyError):
             pass
         if self.conn is conn:
             self.dead = True
 
-    def _handle(self, msg):
+    def _handle(self, msg, conn):
         kind = msg["type"]
         if kind == "PONG":
             self.last_pong = time.time()
         elif kind == "SNAPSHOT":
-            with self.lock:
-                self.board = Board.from_dict(msg["board"])
-                self.seq = msg["seq"]
-                self.leader = msg["leader"]
-                self.connected = True
-                resend = list(self.pending.items())
-            self.last_pong = time.time()
-            self._log("received board snapshot at seq {} ({} cards)".format(self.seq, len(self.board.cards)))
-            for req, op in resend:   # re-send unanswered requests; (client, req) stops duplicates
-                self._log("re-sending pending request {} {}".format(req, describe(op)))
-                self._send({"type": "OP", "client": self.client_id, "req": req, "op": op})
+            with self.op_lock:       # no new request may overtake the ones sent again here
+                with self.lock:
+                    self.board = Board.from_dict(msg["board"])
+                    self.seq = msg["seq"]
+                    self.leader = msg["leader"]
+                    self.connected = True
+                    resend = list(self.pending.items())
+                self.last_pong = time.time()
+                self._log("received board snapshot at seq {} ({} cards)".format(self.seq, len(self.board.cards)))
+                for req, op in resend:   # re-send unanswered requests; (client, req) stops duplicates
+                    self._log("re-sending pending request {} {}".format(req, describe(op)))
+                    self._send({"type": "OP", "client": self.client_id, "req": req, "op": op}, conn)
             self._notify("board")
             self._notify("status")
         elif kind == "EVENT":
@@ -226,7 +224,7 @@ class ClientNode:
                     self.board.apply(msg["op"])
                     self.seq = msg["seq"]
             if gap:
-                self._send({"type": "GET_SNAPSHOT"})
+                self._send({"type": "GET_SNAPSHOT"}, conn)
                 return
             self._notify("event", "seq {}: {}{}".format(
                 msg["seq"], describe(msg["op"]), "" if msg["ok"] else " (rejected: {})".format(msg["result"])))
@@ -235,13 +233,9 @@ class ClientNode:
         elif kind == "OP_RESULT":
             with self.lock:
                 self.pending.pop(msg["req"], None)
-                self.retry_at.pop(msg["req"], None)
                 self.results[msg["req"]] = (msg["ok"], msg["message"])
             self._notify("result", (msg["ok"], msg["message"]))
             self._notify("status")
-        elif kind == "RETRY":
-            with self.lock:
-                self.retry_at[msg["req"]] = time.time() + 0.3
         elif kind == "REDIRECT":
             if msg.get("leader"):
                 self.redirect = msg["leader"]
