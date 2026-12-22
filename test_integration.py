@@ -1,7 +1,7 @@
 """End-to-end test on one machine: real server processes + headless clients.
 
     python test_integration.py            # normal network
-    python test_integration.py --drop 0.2 # 20% of UPDATE/ACK/NACK datagrams dropped
+    python test_integration.py --drop 0.2 # servers ignore 20% of received UPDATE/ACK/NACK
 
 Scenarios: discovery + election at start, replication to all clients, concurrent
 conflicting edits (total order), leader crash -> LCR election + client failover +

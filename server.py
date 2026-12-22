@@ -3,7 +3,7 @@
 Run several of these (on one or more laptops). They discover each other with UDP
 broadcast (plus a unicast seed list), elect a leader with the LeLann-Chang-Roberts
 ring algorithm, and the leader acts as the sequencer of a reliable, totally ordered
-multicast (UPDATE / ACK / NACK / holdback queue) to the replicas.
+multicast (UPDATE / ACK / NACK / holdback queue) to the replicas, on top of IP multicast.
 
     python server.py                       # defaults: auto IP, random TCP/UDP ports
     python server.py --seeds 192.168.0.12  # unicast fallback when broadcast is blocked
@@ -83,6 +83,13 @@ class Server:
         self.tcp_sock.listen(32)
         self.udp_sock = C.make_udp_socket(args.udp_port)
         self.disc_sock = C.make_udp_socket(self.discovery_port, reuse=True)
+        self.mcast_error = None
+        self.mcast_sock = None             # receives the UPDATEs sent to the multicast group
+        try:
+            C.set_multicast_sender(self.udp_sock, self.ip)
+            self.mcast_sock = C.make_multicast_receiver(self.ip)
+        except OSError as error:           # still works: missing UPDATEs are resent by unicast
+            self.mcast_error = error
         self.me = {
             "uuid": self.uuid,
             "ip": self.ip,
@@ -101,9 +108,12 @@ class Server:
         self.entries = []                  # delivered log, entries[i]["seq"] == i + 1
         self.holdback = {}                 # seq -> entry received out of order
         self.requests = {}                 # "client:req" -> seq  (duplicate suppression)
+        self.last_req = {}                 # client -> highest request number in the log
+        self.commit_index = 0              # replicas learn it from heartbeats
 
         # --- leader-only state
-        self.commit_index = 0
+        self.held_ops = []                 # (session, msg) received while paused, in arrival order
+        self.rejected = {}                 # "client:req" -> why the request was refused
         self.acked = {}                    # uuid -> highest seq acknowledged (cumulative)
         self.stuck = {}                    # uuid -> retransmission rounds without progress
         self.last_hb_ack = {}              # uuid -> time of last HEARTBEAT_ACK
@@ -117,7 +127,7 @@ class Server:
         self.participant = False
         self.election_started = 0.0
         self.seen_ring_msgs = collections.deque(maxlen=256)  # ids of ELECTION/ELECTED already handled
-        self.paused = False                # leader refuses new ops while electing
+        self.paused = False                # leader holds back new ops while electing
         self.known_peers = {}              # LOOKING servers we heard during discovery
         self.pending_leader = None         # leader that answered our HELLO
         self.pending_until = 0.0
@@ -143,11 +153,19 @@ class Server:
         return sorted(self.members.values(), key=ring_key)
 
     def send_udp(self, info, msg):
-        if self.drop_rate and msg["type"] in LOSSY_TYPES and random.random() < self.drop_rate:
-            detail = msg.get("entry", {}).get("seq", msg.get("upto", msg.get("from", "")))
-            self.say("(simulated loss) dropped {} {} to {}".format(msg["type"], detail, short(info["uuid"])))
-            return
         C.safe_sendto(self.udp_sock, msg, (info["ip"], info["udp"]))
+
+    def multicast(self, msg):
+        """Send one datagram that reaches every server in the multicast group."""
+        C.safe_sendto(self.udp_sock, msg, (C.MULTICAST_GROUP, C.MULTICAST_PORT))
+
+    def simulate_loss(self, msg):
+        """True if this received datagram should be ignored (--drop)."""
+        if not self.drop_rate or msg["type"] not in LOSSY_TYPES or random.random() >= self.drop_rate:
+            return False
+        detail = msg.get("entry", {}).get("seq", msg.get("upto", msg.get("from", "")))
+        self.say("(simulated loss) dropped {} {} from {}".format(msg["type"], detail, short(msg.get("uuid"))))
+        return True
 
     def broadcast(self, msg):
         for target in self.targets:
@@ -166,10 +184,17 @@ class Server:
             self.say("seed list for unicast discovery: {}".format(
                 ", ".join("{}:{}".format(*seed) for seed in self.seeds)))
         if self.drop_rate:
-            self.say("simulating {:.0%} loss of UPDATE/ACK/NACK datagrams".format(self.drop_rate))
+            self.say("simulating {:.0%} loss of received UPDATE/ACK/NACK datagrams".format(self.drop_rate))
+        if self.mcast_error:
+            self.say("IP multicast is not available on {} ({}) - updates arrive by unicast resend only".format(
+                self.ip, self.mcast_error))
+        else:
+            self.say("joined multicast group {}:{}".format(C.MULTICAST_GROUP, C.MULTICAST_PORT))
         self.spawn(self.tcp_loop)
         self.spawn(self.udp_loop, self.udp_sock)
         self.spawn(self.udp_loop, self.disc_sock)
+        if self.mcast_sock:
+            self.spawn(self.udp_loop, self.mcast_sock)
         self.spawn(self.heartbeat_loop)
         self.spawn(self.monitor_loop)
         self.spawn(self.retransmit_loop)
@@ -182,6 +207,7 @@ class Server:
             self.leader = None
             self.members = {self.uuid: self.me}
             self.holdback = {}
+            self.held_ops = []             # clients resend them to the new leader
             self.pending_leader = leader_hint
             self.pending_until = time.time() + 6 if leader_hint else 0.0
             if self.looking_active:
@@ -238,7 +264,7 @@ class Server:
             except OSError:   # includes Windows ConnectionResetError
                 continue
             msg = C.decode(data)
-            if msg is None or msg.get("uuid") == self.uuid:
+            if msg is None or msg.get("uuid") == self.uuid or self.simulate_loss(msg):
                 continue
             try:
                 self.handle_udp(msg, addr)
@@ -352,7 +378,7 @@ class Server:
         return {
             "type": "SNAPSHOT", "uuid": self.uuid, "leader": self.me, "view": self.view_num,
             "members": list(self.members.values()), "board": self.board.to_dict(),
-            "log": list(self.entries),
+            "log": list(self.entries), "commit": self.commit_index,
         }
 
     def send_snapshot(self, info, snapshot, new):
@@ -375,7 +401,11 @@ class Server:
                 return False
             self.board = Board.from_dict(msg["board"])
             self.entries = list(msg["log"])
-            self.requests = {"{}:{}".format(e["client"], e["req"]): e["seq"] for e in self.entries}
+            self.commit_index = msg["commit"]
+            self.requests = {}
+            self.last_req = {}
+            for entry in self.entries:
+                self.index_request(entry)
             self.holdback = {}
             self.role = REPLICA
             self.leader = msg["leader"]
@@ -419,7 +449,8 @@ class Server:
     # ================================================================ heartbeats & failure detection
     def send_heartbeats(self):
         msg = {"type": "HEARTBEAT", "uuid": self.uuid, "leader": self.me, "view": self.view_num,
-               "members": list(self.members.values()), "last": self.last_seq}
+               "members": list(self.members.values()), "last": self.last_seq,
+               "commit": self.commit_index}
         for info in self.replicas():
             self.send_udp(info, msg)
 
@@ -456,6 +487,7 @@ class Server:
                     self.view_num = msg["view"]
                     self.participant = False
                     self.paused = False
+                    self.held_ops = []
                     self.last_heartbeat = time.time()
                     self.push_queue.put(("redirect_all", leader))
                 elif better:
@@ -477,6 +509,7 @@ class Server:
                         "{}@{}".format(short(m["uuid"]), addr_of(m)) for m in sorted(members.values(), key=ring_key))))
                 self.members = members
                 self.view_num = msg["view"]
+                self.commit_index = max(self.commit_index, min(msg["commit"], self.last_seq))
                 if msg["last"] > self.last_seq:
                     # gap detection: even a lost *last* UPDATE is recovered
                     self.send_udp(leader, {"type": "NACK", "uuid": self.uuid, "from": self.last_seq + 1})
@@ -519,8 +552,8 @@ class Server:
                 if self.participant and now - self.election_started > C.ELECTION_TIMEOUT:
                     self.participant = False
                     if self.role == LEADER:
-                        self.paused = False
                         self.say("election did not finish - continuing as leader")
+                        self.resume_ops()
                     else:
                         reason = "previous election timed out"
             for uid in dead:
@@ -545,13 +578,18 @@ class Server:
                 self.say("removed {} from local view ({})".format(short(uid), why))
 
     # ================================================================ total-order multicast
+    def index_request(self, entry):
+        client = entry["client"]
+        self.requests["{}:{}".format(client, entry["req"])] = entry["seq"]
+        self.last_req[client] = max(entry["req"], self.last_req.get(client, 0))
+
     def deliver(self, entry):
         """Apply one update in sequence order (caller holds the lock)."""
         entry = dict(entry)
         ok, message = self.board.apply(entry["op"])
         entry["ok"], entry["result"] = ok, message
         self.entries.append(entry)
-        self.requests["{}:{}".format(entry["client"], entry["req"])] = entry["seq"]
+        self.index_request(entry)
         self.say("DELIVER seq={} {} (client {} req {}) -> board {}".format(
             entry["seq"], describe(entry["op"]), short(entry["client"]), entry["req"], self.board.digest()))
         return entry
@@ -682,10 +720,18 @@ class Server:
         session.close()
 
     def on_client_op(self, session, msg):
+        """Sequence one request. Requests of one client are always applied in the order sent."""
         req, op = msg["req"], msg["op"]
+        if not isinstance(req, int):
+            return
         with self.lock:
             if self.role != LEADER:
                 self.push_queue.put(("direct", session, {"type": "REDIRECT", "leader": self.leader}))
+                return
+            if self.sessions.get(session.client_id) is not session:
+                return  # replaced by a newer connection, on which the client sends it again
+            if self.paused:
+                self.held_ops.append((session, msg))
                 return
             key = "{}:{}".format(session.client_id, req)
             if key in self.requests:
@@ -696,19 +742,41 @@ class Server:
                         short(session.client_id), req, seq))
                     self.push_queue.put(("direct", session, self.result_msg(entry)))
                 return  # still uncommitted: the commit will answer it
-            if self.paused:
-                self.push_queue.put(("direct", session, {"type": "RETRY", "req": req}))
-                return
-            ok, why = self.board.check(op)
+            why = self.rejected.get(key)
+            if why is None and req < self.last_req.get(session.client_id, 0):
+                # A later request is in the log, so an earlier leader refused this one and its
+                # answer got lost. Applying it now would break the client's own order.
+                why = "Request was rejected."
+            if why is None:
+                ok, why = self.board.check(op)
+            else:
+                ok = False
             if not ok:
+                self.rejected[key] = why
                 self.push_queue.put(("direct", session, {"type": "OP_RESULT", "req": req, "ok": False,
                                                          "message": why, "seq": None}))
                 return
             entry = self.deliver({"seq": self.last_seq + 1, "op": op, "client": session.client_id, "req": req})
             self.sent_time[entry["seq"]] = time.time()
-            for info in self.replicas():
-                self.send_udp(info, self.update_msg(entry))
+            if self.replicas():
+                self.multicast(self.update_msg(entry))
             self.try_commit()
+
+    def resume_ops(self):
+        """End the pause and sequence the held requests first (caller holds the lock)."""
+        self.paused = False
+        held, self.held_ops = self.held_ops, []
+        for session, msg in held:
+            self.on_client_op(session, msg)
+
+    def committed_board(self):
+        """The board without updates that a replica has not ACKed yet (caller holds the lock)."""
+        if self.commit_index == self.last_seq:
+            return self.board
+        board = Board()
+        for entry in self.entries[:self.commit_index]:
+            board.apply(entry["op"])
+        return board
 
     @staticmethod
     def result_msg(entry):
@@ -737,8 +805,9 @@ class Server:
                 session = item[1]
                 with self.lock:
                     if self.role == LEADER:
-                        msg = {"type": "SNAPSHOT", "board": self.board.to_dict(), "seq": self.last_seq,
-                               "leader": self.me, "servers": len(self.members)}
+                        msg = {"type": "SNAPSHOT", "board": self.committed_board().to_dict(),
+                               "seq": self.commit_index, "leader": self.me,
+                               "servers": len(self.members)}
                     else:
                         msg = {"type": "REDIRECT", "leader": self.leader}
                 session.send(msg)
@@ -857,8 +926,10 @@ class Server:
                 self.last_hb_ack[info["uuid"]] = now
                 self.stuck[info["uuid"]] = 0
             if not was_leader:
-                self.commit_index = self.last_seq
+                self.acked = {}
                 self.sent_time = {}
+                self.held_ops = []
+                self.rejected = {}
         # fetch any updates the other servers have that we are missing (in parallel)
         replies = {}
 
@@ -874,12 +945,15 @@ class Server:
             worker.join()
         found = {}
         alive = []
+        confirmed = []                     # last seq of every replica that is following the group
         for info in peers:
             reply = replies.get(info["uuid"])
             if not reply:
                 self.say("server {} did not answer sync - dropping it".format(addr_of(info)))
                 continue
             alive.append((info, reply["last"]))
+            if reply["ready"]:
+                confirmed.append(reply["last"])
             for entry in reply["entries"]:
                 found[entry["seq"]] = entry
         with self.lock:
@@ -900,16 +974,15 @@ class Server:
                 self.acked[info["uuid"]] = min(last, self.last_seq)
                 self.stuck[info["uuid"]] = 0
                 self.last_hb_ack[info["uuid"]] = now
-            if was_leader:
-                self.try_commit()
-            else:
+            if not was_leader:
                 # Every committed update is on all survivors, so we hold all of them. Our extra
-                # (uncommitted) entries are kept; clients retry those requests and get the
-                # logged result. Lagging replicas catch up via heartbeat gap detection + NACK.
-                self.commit_index = self.last_seq
+                # entries stay uncommitted until the lagging replicas have fetched them (heartbeat
+                # gap detection + NACK) and ACKed; only then do clients get to see them.
+                self.commit_index = max(self.commit_index, min(confirmed + [self.last_seq]))
+            self.try_commit()
             self.view_num += 1
             self.participant = False
-            self.paused = False
+            self.resume_ops()
             self.holdback = {}
             self.say("LEADER of view {} with {} server(s), last seq {}, board {}".format(
                 self.view_num, len(self.members), self.last_seq, self.board.digest()))
@@ -933,6 +1006,7 @@ class Server:
             was_leader = self.role == LEADER
             self.participant = False
             self.paused = False
+            self.held_ops = []
             self.holdback = {}
             members = {m["uuid"]: m for m in msg["members"]}
             self.leader = leader
@@ -958,7 +1032,8 @@ class Server:
         with self.lock:
             entries = list(self.entries[start - 1:])
             entries += [self.holdback[s] for s in sorted(self.holdback) if s >= start]
-            return {"type": "SYNC_REP", "uuid": self.uuid, "last": self.last_seq, "entries": entries}
+            return {"type": "SYNC_REP", "uuid": self.uuid, "last": self.last_seq, "entries": entries,
+                    "ready": self.role != LOOKING}
 
 
 def main(argv=None):
@@ -969,7 +1044,7 @@ def main(argv=None):
     parser.add_argument("--discovery-port", type=int, default=C.DISCOVERY_PORT)
     parser.add_argument("--seeds", help="comma separated IPs (or IP:port) for unicast discovery fallback")
     parser.add_argument("--drop", type=float, default=0.0,
-                        help="probability of dropping outgoing UPDATE/ACK/NACK (to demo retransmission)")
+                        help="probability of ignoring a received UPDATE/ACK/NACK (to demo retransmission)")
     args = parser.parse_args(argv)
     server = Server(args)
     server.start()

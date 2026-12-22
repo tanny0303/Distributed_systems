@@ -19,6 +19,7 @@ Only the standard library is used (Python 3.8+, Tkinter for the GUI).
 | `common.py` | Constants (timeouts, ports), length-prefixed JSON framing, UDP/broadcast helpers |
 | `test_board.py` | Unit tests for the board |
 | `test_election.py` | Election tests: a server crashes while its own election message is still in the ring |
+| `test_multicast.py` | Tests for IP multicast, the order of one client's requests, and commit after a takeover |
 | `test_integration.py` | End-to-end test: real server processes, crashes, election, failover |
 | `start_local.ps1` | Opens 3 server windows + 2 GUI clients on one Windows laptop |
 | `seeds.example.txt` | Template for the unicast discovery fallback list |
@@ -42,14 +43,21 @@ Only the standard library is used (Python 3.8+, Tkinter for the GUI).
   leader removes a replica after 3 missed ACKs (or 5 unanswered retransmissions) and multicasts the new view.
   Client and leader exchange `PING/PONG` over TCP every 2 s; a closed connection or 2 missed PONGs = failure.
 * **Reliable total-order multicast.** The leader is the sequencer: it gives each client operation the next
-  global seq and sends `UPDATE(view, seq, op)` over UDP to every replica. Replicas put out-of-order messages
+  global seq and sends `UPDATE(view, seq, op)` once to the IP multicast group `239.1.2.3:5007`, which every
+  server has joined (TTL 1, so it stays on the local network). Replicas put out-of-order messages
   in a **holdback queue**, deliver strictly in seq order, send cumulative `ACK`, and `NACK(from seq)` on a gap.
-  The leader retransmits unacknowledged updates every 0.5 s (up to 5 times). Heartbeats carry the last seq, so
+  Missing updates are resent by UDP unicast to the replica that needs them: on a NACK, and every 0.5 s while an
+  update is unacknowledged (up to 5 times). If a network blocks multicast, updates still arrive this way, but
+  each takes up to about 0.5 s longer. Heartbeats carry the last seq, so
   even a lost last update is detected. When **all** live replicas ACKed, the leader commits, answers the
-  client and pushes the update to all clients over TCP.
+  client and pushes the update to all clients over TCP. A new leader follows the same rule: updates that some
+  replica does not have yet stay uncommitted, and hidden from clients, until that replica has ACKed them.
 * **Idempotent retries.** Every client request is tagged `(client UUID, request no.)`. After a failover the
   client re-sends unanswered requests to the new leader; a request that is already in the log is answered
   from the log instead of being applied twice.
+* **Order per client.** Requests of one client are applied in the order it sent them. While an election runs, the
+  leader holds new requests in a queue and sequences them afterwards in arrival order. After a reconnect the client
+  first re-sends its unanswered requests, then sends new ones.
 * **Concurrency.** Each server runs threads for the TCP accept loop (+ one per client), the UDP data and
   discovery listeners, heartbeat sender, failure detector, retransmission timer and a client-push thread. One
   lock protects board, log, holdback queue and view. The GUI thread reads a queue filled by the network thread.
@@ -84,7 +92,7 @@ New-NetFirewallRule -DisplayName "SyncBoard python" -Direction Inbound -Program 
 ### A1. Automated tests (about 1 minute)
 
 ```powershell
-python -m unittest test_board test_election -v
+python -m unittest test_board test_election test_multicast -v
 ```
 
 ```powershell
@@ -188,7 +196,7 @@ python client.py --seeds 192.168.137.1,192.168.137.25
 
 `server.py`: `--ip` advertised IP (auto-detected by default), `--tcp-port`, `--udp-port` (random by default),
 `--discovery-port` (default 50000, must match on all nodes), `--seeds` (unicast fallback list),
-`--drop P` (drop outgoing UPDATE/ACK/NACK datagrams with probability P, for demonstrating reliability).
+`--drop P` (ignore received UPDATE/ACK/NACK datagrams with probability P, for demonstrating reliability).
 
 `client.py`: `--cli` (text interface), `--seeds`, `--discovery-port`, `-v` (log connection events).
 
@@ -199,9 +207,10 @@ CLI commands: `add <title>`, `edit <id> <title>`, `move <id> todo|progress|done`
 | Channel | Messages |
 |---|---|
 | UDP broadcast / seeds (port 50000) | `HELLO`, `WHO_IS_LEADER`, `LEADER_ANNOUNCE` |
-| UDP server data port | `WELCOME`, `HELLO_REPLY`, `LEADER_IS`, `HEARTBEAT` (with view), `HEARTBEAT_ACK`, `UPDATE`, `ACK`, `NACK`, `REJOIN` |
+| UDP multicast (239.1.2.3, port 5007) | `UPDATE` (first transmission) |
+| UDP server data port | `WELCOME`, `HELLO_REPLY`, `LEADER_IS`, `HEARTBEAT` (with view), `HEARTBEAT_ACK`, `UPDATE` (resent), `ACK`, `NACK`, `REJOIN` |
 | TCP server to server (short connections) | `ELECTION`, `ELECTED`, `SNAPSHOT` / `SNAPSHOT_OK`, `SYNC_REQ` / `SYNC_REP` |
-| TCP client to leader (one long connection) | client sends `CLIENT_HELLO`, `OP(req, op)`, `PING`, `GET_SNAPSHOT`; leader sends `SNAPSHOT`, `EVENT(seq, op)`, `OP_RESULT`, `RETRY`, `REDIRECT`, `PONG` |
+| TCP client to leader (one long connection) | client sends `CLIENT_HELLO`, `OP(req, op)`, `PING`, `GET_SNAPSHOT`; leader sends `SNAPSHOT`, `EVENT(seq, op)`, `OP_RESULT`, `REDIRECT`, `PONG` |
 
 TCP frames are a 4-byte big-endian length followed by UTF-8 JSON.
 
