@@ -10,6 +10,7 @@ multicast (UPDATE / ACK / NACK / holdback queue) to the replicas.
     python server.py --drop 0.2            # simulate 20% loss of UPDATE/ACK/NACK datagrams
 """
 import argparse
+import collections
 import queue
 import random
 import socket
@@ -115,6 +116,7 @@ class Server:
         self.last_heartbeat = time.time()
         self.participant = False
         self.election_started = 0.0
+        self.seen_ring_msgs = collections.deque(maxlen=256)  # ids of ELECTION/ELECTED already handled
         self.paused = False                # leader refuses new ops while electing
         self.known_peers = {}              # LOOKING servers we heard during discovery
         self.pending_leader = None         # leader that answered our HELLO
@@ -766,7 +768,8 @@ class Server:
         if len(ring) <= 1:
             self.become_leader()
             return
-        if not self.forward_ring({"type": "ELECTION", "uuid": self.uuid, "cand": cand, "cand_info": self.me}):
+        if not self.forward_ring({"type": "ELECTION", "id": str(uuid.uuid4()), "uuid": self.uuid,
+                                  "cand": cand, "cand_info": self.me}):
             self.become_leader()
 
     def forward_ring(self, msg):
@@ -789,11 +792,26 @@ class Server:
                     with self.lock:
                         self.members.pop(succ["uuid"], None)
 
+    def already_seen(self, msg):
+        """True if this ring message was here before (caller holds the lock).
+
+        Its originator normally takes it off the ring. A second visit means the originator
+        crashed: drop the message without touching any timer, so that the survivors time
+        out and start a new election instead of forwarding it forever.
+        """
+        if msg["id"] in self.seen_ring_msgs:
+            self.say("{}: message came round again, its originator is gone -> drop".format(msg["type"]))
+            return True
+        self.seen_ring_msgs.append(msg["id"])
+        return False
+
     def on_election(self, msg):
         cand = msg["cand"]
         won = False
         out = None
         with self.lock:
+            if self.already_seen(msg):
+                return
             if self.role == LEADER:
                 self.paused = True
             if self.role == LOOKING:
@@ -809,13 +827,14 @@ class Server:
                     out = msg
                     self.say("ELECTION: candidate (seq {}, {}) beats mine -> forward".format(cand[0], short(cand[1])))
                 elif not self.participant:
-                    out = dict(msg, cand=mine, cand_info=self.me)
+                    out = dict(msg, id=str(uuid.uuid4()), cand=mine, cand_info=self.me)
                     self.say("ELECTION: my candidate (seq {}, {}) beats (seq {}, {}) -> replace".format(
                         mine[0], short(mine[1]), cand[0], short(cand[1])))
                 else:
                     self.say("ELECTION: dropping weaker candidate (seq {}, {})".format(cand[0], short(cand[1])))
-                self.participant = True
-                self.election_started = time.time()
+                if out:   # a dropped weaker candidate must not delay our own timeout
+                    self.participant = True
+                    self.election_started = time.time()
         if won:
             self.become_leader()
         elif out:
@@ -894,8 +913,8 @@ class Server:
             self.holdback = {}
             self.say("LEADER of view {} with {} server(s), last seq {}, board {}".format(
                 self.view_num, len(self.members), self.last_seq, self.board.digest()))
-            elected = {"type": "ELECTED", "uuid": self.uuid, "leader": self.me, "view": self.view_num,
-                       "members": list(self.members.values())}
+            elected = {"type": "ELECTED", "id": str(uuid.uuid4()), "uuid": self.uuid, "leader": self.me,
+                       "view": self.view_num, "members": list(self.members.values())}
             self.send_heartbeats()
             self.last_announce = 0.0
         if not was_leader:
@@ -909,6 +928,8 @@ class Server:
             return
         rejoin = False
         with self.lock:
+            if self.already_seen(msg):
+                return
             was_leader = self.role == LEADER
             self.participant = False
             self.paused = False

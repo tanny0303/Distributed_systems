@@ -18,6 +18,7 @@ Only the standard library is used (Python 3.8+, Tkinter for the GUI).
 | `board.py` | Deterministic board state machine (adapted from the original `TaskBoard`) |
 | `common.py` | Constants (timeouts, ports), length-prefixed JSON framing, UDP/broadcast helpers |
 | `test_board.py` | Unit tests for the board |
+| `test_election.py` | Election tests: a server crashes while its own election message is still in the ring |
 | `test_integration.py` | End-to-end test: real server processes, crashes, election, failover |
 | `start_local.ps1` | Opens 3 server windows + 2 GUI clients on one Windows laptop |
 | `seeds.example.txt` | Template for the unicast discovery fallback list |
@@ -33,6 +34,8 @@ Only the standard library is used (Python 3.8+, Tkinter for the GUI).
 * **Election (LeLann-Chang-Roberts).** The ring is ordered by IP:port. Candidates are compared as
   `(last delivered seq, UUID)`, so the most up-to-date server wins and no committed update is lost. Election
   runs at system start, when a new server joins, and when the leader fails. Dead ring neighbours are skipped.
+  Every ring message has an id; a server drops one it has already seen, so a message whose sender crashed cannot
+  circulate forever and the survivors time out and elect again.
   The winner fetches any updates it is missing from the others (`SYNC_REQ`) before it starts serving.
 * **Heartbeats.** Leader to every replica: UDP `HEARTBEAT` every 1 s (carries the view and last seq), replica
   answers `HEARTBEAT_ACK`. A replica that misses 3 heartbeats suspects the leader and starts an election. The
@@ -81,7 +84,7 @@ New-NetFirewallRule -DisplayName "SyncBoard python" -Direction Inbound -Program 
 ### A1. Automated tests (about 1 minute)
 
 ```powershell
-python -m unittest test_board -v
+python -m unittest test_board test_election -v
 ```
 
 ```powershell
